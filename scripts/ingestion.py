@@ -25,31 +25,49 @@ engine = create_engine(DATABASE_URL)
 
 # --- 1. Fetch Structured Data 1 (Stock Prices) ---
 def fetch_stock_data(tickers):
-    """Fetches historical stock data for the given tickers from Yahoo Finance."""
-    print("Fetching historical stock data...")
+    """
+    Fetches historical OHLCV data for the given tickers from Yahoo Finance.
+    """
+    print("Fetching historical stock data (OHLCV)...")
     # Fetch data for the last 5 years
     data = yf.download(tickers, period="5y", auto_adjust=True)
     
-    # We only need the closing prices for this example
-    stock_prices = data['Close']
+    # The downloaded data has multi-level columns ('Open', 'AAPL'), ('Close', 'AAPL'), etc.
+    # We need to restructure it into a "long" format.
     
-    # Reset index to make 'Date' a column and melt the dataframe
-    stock_prices = stock_prices.reset_index()
-    stock_prices = stock_prices.melt(id_vars="Date", var_name="Ticker", value_name="Close")
+    # "Stack" the Ticker level from columns into the index
+    data = data.stack()
+
+    # Reset the index to turn 'Date' and 'Ticker' from index levels into columns
+    data.reset_index(inplace=True)
+
+    # Make column names lowercase for consistency
+    data.columns = data.columns.str.lower()
     
-    print(f"Successfully fetched {len(stock_prices)} rows of stock data.")
-    return stock_prices
+    print(f"Successfully fetched {len(data)} rows of stock data.")
+    return data
 
 # --- 2. Fetch Structured Data 2 (Macroeconomic) ---
 def fetch_macro_data():
-    """Fetches 10-Year Treasury Rate from FRED."""
-    print("Fetching macroeconomic data (10-Year Treasury Rate)...")
-    # Set start date for the data
+    """Fetches multiple macroeconomic indicators from FRED."""
+    print("Fetching macroeconomic data...")
+
+    # Define the start date and the list of FRED symbols
     start_date = '2010-01-01'
-    # DGS10 is the symbol for the 10-Year Treasury Rate
-    macro_data = web.DataReader('DGS10', 'fred', start_date)
+    macro_symbols = {
+        'DGS10': 'treasury_10y_rate',
+        'VIXCLS': 'vix_close',
+        'FEDFUNDS': 'fed_funds_rate'
+    }
+
+    # Fetch all symbols at once
+    macro_data = web.DataReader(list(macro_symbols.keys()), 'fred', start_date)
+
+    # Rename columns to be more descriptive
+    macro_data.rename(columns=macro_symbols, inplace=True)
+
     macro_data.reset_index(inplace=True)
-    macro_data.rename(columns={'DATE': 'Date', 'DGS10': 'treasury_10y_rate'}, inplace=True)
+    macro_data.rename(columns={'DATE': 'Date'}, inplace=True)
     print("Successfully fetched macro data.")
     return macro_data
 
