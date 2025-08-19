@@ -43,30 +43,34 @@ if selected_ticker:
 
             with col2:
                 st.subheader("What's Driving the Score?")
-                explanation_df = pd.DataFrame(
-                    data['explanation'].items(),
-                    columns=['Feature', 'Contribution']
-                )
                 
                 # --- THIS IS THE CORRECTED GRAPH CODE ---
-                # Add a color column based on the value
-                explanation_df['Color'] = ['#008000' if x > 0 else '#FF0000' for x in explanation_df['Contribution']]
-                
-                # Use the new color column in the chart
-                st.bar_chart(
-                    explanation_df.set_index('Feature'),
-                    y='Contribution',
-                    color='Color'
-                )
-                st.write("Positive values (green) increase the score (lower risk), while negative values (red) decrease it (higher risk).")
+                explanation_data = data.get('explanation', {})
+                if explanation_data:
+                    explanation_df = pd.DataFrame.from_dict(
+                        explanation_data, 
+                        orient='index', 
+                        columns=['Contribution']
+                    )
+                    st.bar_chart(explanation_df)
+                    st.write("Positive values increase the score (lower risk), while negative values decrease it (higher risk).")
+                else:
+                    st.write("Explanation data is not available.")
             
             st.subheader("Relevant News Headlines")
             with st.expander("Click to see the latest news articles"):
-                for article in data['latest_news']:
-                    st.write(f"- **{article['title']}** *(Source: {article['source']})*")
+                # Check if 'latest_news' key exists and is a list
+                latest_news = data.get('latest_news', [])
+                if isinstance(latest_news, list):
+                    for article in latest_news:
+                        st.write(f"- **{article.get('title', 'No Title')}** *(Source: {article.get('source', 'Unknown')})*")
+                else:
+                    st.write("News data is not in the expected format.")
         
         else:
             st.error(f"Error from API: {data.get('error', 'Unknown error')}")
             
     except requests.exceptions.ConnectionError:
         st.error("Connection Error: Could not connect to the backend API. Is the uvicorn server running?")
+    except requests.exceptions.JSONDecodeError:
+        st.error("Failed to decode API response. The backend might have crashed. Please check the backend server's command prompt for errors.")

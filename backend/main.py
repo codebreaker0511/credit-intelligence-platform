@@ -7,16 +7,15 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 import pandas_ta as ta
+from transformers import pipeline # <-- NEW IMPORT
 
-# --- 1. SETUP & MODEL LOADING ---
+# --- 1. SETUP & MODEL/PIPELINE LOADING ---
 
-# Initialize the FastAPI app
 app = FastAPI(
     title="Explainable Credit Intelligence API",
     description="API to serve real-time credit scores and explanations."
 )
 
-# Allow CORS for frontend development
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -25,24 +24,32 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Load the trained model and SHAP explainer
-# These are loaded only ONCE when the API starts, making it efficient
-try:
-    model = xgb.XGBClassifier()
-    model.load_model("backend/credit_model.xgb")
-    
-    with open("backend/shap_explainer.pkl", "rb") as f:
-        explainer = pickle.load(f)
-    print("Model and explainer loaded successfully.")
-except Exception as e:
-    print(f"Error loading model or explainer: {e}")
-    model = None
-    explainer = None
+# Global variables to hold the loaded models
+model = None
+explainer = None
+sentiment_pipeline = None
+
+@app.on_event("startup")
+def load_models():
+    """Load all models and pipelines once on server startup."""
+    global model, explainer, sentiment_pipeline
+    try:
+        model = xgb.XGBClassifier()
+        model.load_model("backend/credit_model.xgb")
+        
+        with open("backend/shap_explainer.pkl", "rb") as f:
+            explainer = pickle.load(f)
+            
+        # Load the sentiment analysis pipeline on startup
+        sentiment_pipeline = pipeline("sentiment-analysis", model="distilbert-base-uncased-finetuned-sst-2-english")
+        
+        print("Model, explainer, and sentiment pipeline loaded successfully.")
+    except Exception as e:
+        print(f"Error loading models or pipeline: {e}")
 
 # Connect to the database
 DATABASE_URL = "sqlite:///credit_data.db"
 engine = create_engine(DATABASE_URL)
-
 
 
 def get_latest_features(ticker: str):
@@ -50,13 +57,7 @@ def get_latest_features(ticker: str):
     Fetches the most recent data for a given ticker from the database
     and engineers the features required by the model.
     """
-    # Fetch the last 250 days of data to have enough for a 200-day moving average
-    query = f"""
-    SELECT * FROM stock_prices 
-    WHERE Ticker = '{ticker}' 
-    ORDER BY date DESC 
-    LIMIT 250
-    """
+    query = f"SELECT * FROM stock_prices WHERE Ticker = '{ticker}' ORDER BY date DESC LIMIT 250"
     stock_df = pd.read_sql(query, engine, index_col='date', parse_dates=['date'])
     stock_df.rename(columns={'open': 'Open', 'high': 'High', 'low': 'Low', 'close': 'Close', 'volume': 'Volume'}, inplace=True)
     stock_df.sort_index(inplace=True)
@@ -66,25 +67,30 @@ def get_latest_features(ticker: str):
     news_query = f"SELECT * FROM news_articles WHERE ticker = '{ticker}' ORDER BY publishedAt DESC LIMIT 10"
     news_df = pd.read_sql(news_query, engine, parse_dates=['publishedAt'])
 
-    # Combine and engineer features
     df = pd.merge(stock_df, macro_df, left_index=True, right_index=True, how='left').ffill()
 
-    # Calculate features using pandas-ta
     df['rsi_14'] = ta.rsi(df['Close'], length=14)
-    
-    # --- THIS IS THE CORRECTED LINE ---
-    # The function returns a Series, so we assign it directly.
     df['atr_14'] = ta.atr(df['High'], df['Low'], df['Close'], length=14)
-    
     df['ma_50'] = ta.sma(df['Close'], length=50)
     df['ma_200'] = ta.sma(df['Close'], length=200)
     df['ma_diff'] = df['ma_50'] - df['ma_200']
     
-    # Placeholder for live sentiment
-    df['sentiment_score'] = 0.0
+    # --- THIS IS THE CORRECTED SENTIMENT LOGIC ---
+    live_sentiment_score = 0.0
+    if not news_df.empty and sentiment_pipeline:
+        sentiments = sentiment_pipeline(news_df['title'].tolist())
+        # Correctly apply positive/negative value based on label
+        scores = [s['score'] if s['label'] == 'POSITIVE' else -s['score'] for s in sentiments]
+        if scores:
+            live_sentiment_score = sum(scores) / len(scores)
+
+    df['sentiment_score'] = live_sentiment_score
     
     latest_features = df.dropna().tail(1)
     return latest_features, news_df
+
+# --- 3. API ENDPOINT ---
+# (Your @app.get("/score/{ticker}") function remains the same, no changes needed there)
 
 # --- 3. API ENDPOINT ---
 
