@@ -1,0 +1,133 @@
+import pandas as pd
+import xgboost as xgb
+import shap
+import pickle
+from sqlalchemy import create_engine
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+import uvicorn
+
+# --- 1. SETUP & MODEL LOADING ---
+
+# Initialize the FastAPI app
+app = FastAPI(
+    title="Explainable Credit Intelligence API",
+    description="API to serve real-time credit scores and explanations."
+)
+
+# Allow CORS for frontend development
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Load the trained model and SHAP explainer
+# These are loaded only ONCE when the API starts, making it efficient
+try:
+    model = xgb.XGBClassifier()
+    model.load_model("backend/credit_model.xgb")
+    
+    with open("backend/shap_explainer.pkl", "rb") as f:
+        explainer = pickle.load(f)
+    print("Model and explainer loaded successfully.")
+except Exception as e:
+    print(f"Error loading model or explainer: {e}")
+    model = None
+    explainer = None
+
+# Connect to the database
+DATABASE_URL = "sqlite:///credit_data.db"
+engine = create_engine(DATABASE_URL)
+
+
+# --- 2. HELPER FUNCTION ---
+
+def get_latest_features(ticker: str):
+    """
+    Fetches the most recent data for a given ticker from the database
+    and engineers the features required by the model.
+    """
+    # Fetch the last 60 days of data to calculate rolling features
+    query = f"""
+    SELECT Date, Close FROM stock_prices 
+    WHERE Ticker = '{ticker}' 
+    ORDER BY Date DESC 
+    LIMIT 60
+    """
+    stock_df = pd.read_sql(query, engine, index_col='Date', parse_dates=['Date'])
+    
+    # Fetch the most recent macro data
+    macro_df = pd.read_sql("SELECT * FROM macro_data ORDER BY Date DESC LIMIT 60", engine, index_col='Date', parse_dates=['Date'])
+    
+    # Fetch the most recent news sentiment
+    news_query = f"""
+    SELECT publishedAt, title FROM news_articles
+    WHERE Ticker = '{ticker}'
+    ORDER BY publishedAt DESC
+    LIMIT 10
+    """
+    news_df = pd.read_sql(news_query, engine, parse_dates=['publishedAt'])
+
+    # Combine and engineer features
+    df = pd.merge(stock_df, macro_df, on='Date', how='left').fillna(method='ffill').sort_index()
+
+    # Calculate features (must match the training script!)
+    df['volatility_30d'] = df['Close'].pct_change().rolling(window=30).std()
+    df['price_change_30d'] = df['Close'].pct_change(periods=30)
+    
+    # We don't have real-time sentiment, so we'll use a placeholder for now
+    # In a real system, you would calculate this live
+    df['sentiment_score'] = 0.0 # Placeholder
+    
+    # Return the most recent row as a DataFrame
+    latest_features = df.dropna().tail(1)
+    return latest_features, news_df
+
+
+# --- 3. API ENDPOINT ---
+
+@app.get("/score/{ticker}")
+def get_credit_score(ticker: str):
+    """
+    Generates a credit score and explanation for a given company ticker.
+    """
+    if model is None or explainer is None:
+        return {"error": "Model not loaded. Please check server logs."}
+
+    # 1. Get the latest features for the requested ticker
+    latest_features, latest_news = get_latest_features(ticker.upper())
+    
+    if latest_features.empty:
+        return {"error": f"Not enough data to generate a score for {ticker}."}
+
+    # 2. Define the feature set for the model
+    features_for_model = ['Close', 'sentiment_score', 'volatility_30d', 'price_change_30d', 'treasury_10y_rate']
+    X = latest_features[features_for_model]
+
+    # 3. Predict the probability of a "high risk" event
+    risk_probability = model.predict_proba(X)[0][1]
+    
+    # Our "credit score" is the inverse of risk (1 - probability of risk)
+    credit_score = (1 - risk_probability) * 100
+
+    # 4. Get SHAP values for explanation
+    shap_values = explainer.shap_values(X)
+    
+    # 5. CONVERT NUMPY TYPES TO STANDARD PYTHON TYPES FOR JSON
+    # Convert explanation values to standard floats
+    explanation = {feature: float(round(value, 4)) for feature, value in zip(X.columns, shap_values[0])} # <-- MODIFIED
+
+    # Convert model features to standard floats
+    model_features_dict = X.to_dict('records')[0]
+    sanitized_features = {key: float(value) for key, value in model_features_dict.items()} # <-- NEW
+
+    return {
+        "ticker": ticker.upper(),
+        "credit_score": float(round(credit_score, 2)), # <-- MODIFIED
+        "explanation": explanation,
+        "model_features": sanitized_features, # <-- MODIFIED
+        "latest_news": latest_news.to_dict('records')
+    }
