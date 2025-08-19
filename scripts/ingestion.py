@@ -96,7 +96,7 @@ def fetch_news_data(tickers, api_key):
         
         for article in articles:
             all_news.append({
-                "Ticker": ticker,
+                "ticker": ticker,
                 "publishedAt": article["publishedAt"],
                 "title": article["title"],
                 "source": article["source"]["name"]

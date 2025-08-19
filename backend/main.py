@@ -6,6 +6,7 @@ from sqlalchemy import create_engine
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
+import pandas_ta as ta
 
 # --- 1. SETUP & MODEL LOADING ---
 
@@ -43,49 +44,47 @@ DATABASE_URL = "sqlite:///credit_data.db"
 engine = create_engine(DATABASE_URL)
 
 
-# --- 2. HELPER FUNCTION ---
 
 def get_latest_features(ticker: str):
     """
     Fetches the most recent data for a given ticker from the database
     and engineers the features required by the model.
     """
-    # Fetch the last 60 days of data to calculate rolling features
+    # Fetch the last 250 days of data to have enough for a 200-day moving average
     query = f"""
-    SELECT Date, Close FROM stock_prices 
+    SELECT * FROM stock_prices 
     WHERE Ticker = '{ticker}' 
-    ORDER BY Date DESC 
-    LIMIT 60
+    ORDER BY date DESC 
+    LIMIT 250
     """
-    stock_df = pd.read_sql(query, engine, index_col='Date', parse_dates=['Date'])
+    stock_df = pd.read_sql(query, engine, index_col='date', parse_dates=['date'])
+    stock_df.rename(columns={'open': 'Open', 'high': 'High', 'low': 'Low', 'close': 'Close', 'volume': 'Volume'}, inplace=True)
+    stock_df.sort_index(inplace=True)
     
-    # Fetch the most recent macro data
-    macro_df = pd.read_sql("SELECT * FROM macro_data ORDER BY Date DESC LIMIT 60", engine, index_col='Date', parse_dates=['Date'])
+    macro_df = pd.read_sql("SELECT * FROM macro_data ORDER BY Date DESC LIMIT 250", engine, index_col='Date', parse_dates=['Date'])
     
-    # Fetch the most recent news sentiment
-    news_query = f"""
-    SELECT publishedAt, title FROM news_articles
-    WHERE Ticker = '{ticker}'
-    ORDER BY publishedAt DESC
-    LIMIT 10
-    """
+    news_query = f"SELECT * FROM news_articles WHERE ticker = '{ticker}' ORDER BY publishedAt DESC LIMIT 10"
     news_df = pd.read_sql(news_query, engine, parse_dates=['publishedAt'])
 
     # Combine and engineer features
-    df = pd.merge(stock_df, macro_df, on='Date', how='left').fillna(method='ffill').sort_index()
+    df = pd.merge(stock_df, macro_df, left_index=True, right_index=True, how='left').ffill()
 
-    # Calculate features (must match the training script!)
-    df['volatility_30d'] = df['Close'].pct_change().rolling(window=30).std()
-    df['price_change_30d'] = df['Close'].pct_change(periods=30)
+    # Calculate features using pandas-ta
+    df['rsi_14'] = ta.rsi(df['Close'], length=14)
     
-    # We don't have real-time sentiment, so we'll use a placeholder for now
-    # In a real system, you would calculate this live
-    df['sentiment_score'] = 0.0 # Placeholder
+    # --- THIS IS THE CORRECTED LINE ---
+    # The function returns a Series, so we assign it directly.
+    df['atr_14'] = ta.atr(df['High'], df['Low'], df['Close'], length=14)
     
-    # Return the most recent row as a DataFrame
+    df['ma_50'] = ta.sma(df['Close'], length=50)
+    df['ma_200'] = ta.sma(df['Close'], length=200)
+    df['ma_diff'] = df['ma_50'] - df['ma_200']
+    
+    # Placeholder for live sentiment
+    df['sentiment_score'] = 0.0
+    
     latest_features = df.dropna().tail(1)
     return latest_features, news_df
-
 
 # --- 3. API ENDPOINT ---
 
@@ -104,7 +103,7 @@ def get_credit_score(ticker: str):
         return {"error": f"Not enough data to generate a score for {ticker}."}
 
     # 2. Define the feature set for the model
-    features_for_model = ['Close', 'sentiment_score', 'volatility_30d', 'price_change_30d', 'treasury_10y_rate']
+    features_for_model = ['sentiment_score', 'treasury_10y_rate', 'vix_close', 'fed_funds_rate', 'rsi_14', 'atr_14', 'ma_diff']
     X = latest_features[features_for_model]
 
     # 3. Predict the probability of a "high risk" event
