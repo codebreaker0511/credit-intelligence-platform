@@ -129,3 +129,11 @@ wheel==0.45.1
 wsproto==1.2.0
 xgboost==3.0.4
 yfinance==0.2.65
+yfinance
+pandas
+sqlalchemy
+requests
+python-dotenv
+pandas-datareader
+textblob
+numpy
